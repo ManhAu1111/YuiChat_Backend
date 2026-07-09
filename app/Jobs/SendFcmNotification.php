@@ -45,10 +45,12 @@ class SendFcmNotification implements ShouldQueue
      */
     public function handle(Messaging $messaging): void
     {
-        // Get all active devices for the users
+        // Get the single most recently active device for each user to prevent duplicate notifications
         $devices = UserDevice::whereIn('user_id', $this->userIds)
             ->whereNotNull('fcm_token')
-            ->get();
+            ->orderBy('last_active_at', 'desc')
+            ->get()
+            ->unique('user_id');
 
         if ($devices->isEmpty()) {
             return;
