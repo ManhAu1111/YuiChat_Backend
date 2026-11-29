@@ -5,6 +5,7 @@ namespace App\Modules\Chat\Controllers;
 use App\Http\Controllers\Controller;
 use App\Models\Conversation;
 use App\Models\Participant;
+use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -62,13 +63,13 @@ class ConversationController extends Controller
             Participant::create([
                 'conversation_id' => $conversation->id,
                 'user_id' => $authUserId,
-                'role' => 'member',
+                'role' => Participant::ROLE_MEMBER,
             ]);
 
             Participant::create([
                 'conversation_id' => $conversation->id,
                 'user_id' => $targetUserId,
-                'role' => 'member',
+                'role' => Participant::ROLE_MEMBER,
             ]);
 
             return response()->json($conversation);
@@ -93,7 +94,7 @@ class ConversationController extends Controller
 
         $groupName = $request->name;
         if (empty($groupName)) {
-            $users = \App\Models\User::whereIn('id', array_slice($userIds, 0, 2))->pluck('name')->toArray();
+            $users = User::whereIn('id', array_slice($userIds, 0, 2))->pluck('name')->toArray();
             $groupName = auth()->user()->name . ', ' . implode(', ', $users);
             if (count($userIds) > 2) {
                 $groupName .= '...';
@@ -109,14 +110,14 @@ class ConversationController extends Controller
             Participant::create([
                 'conversation_id' => $conversation->id,
                 'user_id' => $authUserId,
-                'role' => 'admin',
+                'role' => Participant::ROLE_ADMIN,
             ]);
 
             foreach ($userIds as $id) {
                 Participant::create([
                     'conversation_id' => $conversation->id,
                     'user_id' => $id,
-                    'role' => 'member',
+                    'role' => Participant::ROLE_MEMBER,
                 ]);
             }
 
@@ -126,7 +127,7 @@ class ConversationController extends Controller
 
             $adder = auth()->user();
             foreach ($userIds as $id) {
-                $user = \App\Models\User::find($id);
+                $user = User::find($id);
                 if ($user) {
                     $user->notify(new \App\Modules\Chat\Notifications\GroupAddedNoti($adder, $loadedConversation));
                     broadcast(new \App\Events\AddedToGroup($loadedConversation, $id))->toOthers();
@@ -151,13 +152,13 @@ class ConversationController extends Controller
             return response()->json(['message' => 'Not a group chat.'], 400);
         }
 
-        $adminParticipant = Participant::where('conversation_id', $id)
+        $actorParticipant = Participant::where('conversation_id', $id)
             ->where('user_id', $authUserId)
-            ->where('role', 'admin')
+            ->whereIn('role', [Participant::ROLE_ADMIN, Participant::ROLE_SUB_ADMIN])
             ->first();
 
-        if (!$adminParticipant) {
-            return response()->json(['message' => 'Only admins can add members.'], 403);
+        if (!$actorParticipant) {
+            return response()->json(['message' => 'Only admins or sub-admins can add members.'], 403);
         }
 
         return DB::transaction(function () use ($conversation, $request) {
@@ -171,23 +172,22 @@ class ConversationController extends Controller
                     Participant::create([
                         'conversation_id' => $conversation->id,
                         'user_id' => $userId,
-                        'role' => 'member',
+                        'role' => Participant::ROLE_MEMBER,
                     ]);
                     $newlyAddedIds[] = $userId;
                 }
             }
-            
-            // Reload with participants
+
             $loadedConversation = $conversation->load(['participants.user' => function ($q) {
                 $q->select('id', 'name', 'username', 'avatar', 'is_online', 'last_active_at')->with('activeStatus');
             }]);
 
             $adder = auth()->user();
-            foreach ($newlyAddedIds as $id) {
-                $user = \App\Models\User::find($id);
+            foreach ($newlyAddedIds as $uid) {
+                $user = User::find($uid);
                 if ($user) {
                     $user->notify(new \App\Modules\Chat\Notifications\GroupAddedNoti($adder, $loadedConversation));
-                    broadcast(new \App\Events\AddedToGroup($loadedConversation, $id))->toOthers();
+                    broadcast(new \App\Events\AddedToGroup($loadedConversation, $uid))->toOthers();
                 }
             }
 
@@ -212,30 +212,107 @@ class ConversationController extends Controller
             return response()->json(['message' => 'User not in group.'], 404);
         }
 
-        if ($userId != $authUserId) {
-            $adminParticipant = Participant::where('conversation_id', $id)
+        if ((int) $userId !== (int) $authUserId) {
+            $actorParticipant = Participant::where('conversation_id', $id)
                 ->where('user_id', $authUserId)
-                ->where('role', 'admin')
                 ->first();
 
-            if (!$adminParticipant) {
-                return response()->json(['message' => 'Only admins can remove members.'], 403);
+            if (!$actorParticipant || !$actorParticipant->canManageGroup()) {
+                return response()->json(['message' => 'Only admins or sub-admins can remove members.'], 403);
+            }
+
+            // Phó nhóm (sub_admin) chỉ được phép xóa thành viên thường (member)
+            if ($actorParticipant->isSubAdmin() && $participantToRemove->role !== Participant::ROLE_MEMBER) {
+                return response()->json(['message' => 'Sub-admins can only remove regular members.'], 403);
             }
         }
 
+        $removedRole = $participantToRemove->role;
         $participantToRemove->delete();
 
-        if ($userId == $authUserId && $participantToRemove->role === 'admin') {
-            $otherAdmin = Participant::where('conversation_id', $id)->where('role', 'admin')->exists();
-            if (!$otherAdmin) {
-                $oldestMember = Participant::where('conversation_id', $id)->orderBy('id')->first();
-                if ($oldestMember) {
-                    $oldestMember->update(['role' => 'admin']);
+        // Quy tắc kế thừa quyền tự động khi Trưởng nhóm rời nhóm
+        if ((int) $userId === (int) $authUserId && $removedRole === Participant::ROLE_ADMIN) {
+            $otherAdminExists = Participant::where('conversation_id', $id)
+                ->where('role', Participant::ROLE_ADMIN)
+                ->exists();
+
+            if (!$otherAdminExists) {
+                // Ưu tiên 1: Phó nhóm (sub_admin) tham gia sớm nhất
+                $successor = Participant::where('conversation_id', $id)
+                    ->where('role', Participant::ROLE_SUB_ADMIN)
+                    ->orderBy('id', 'asc')
+                    ->first();
+
+                // Ưu tiên 2: Thành viên (member) tham gia sớm nhất
+                if (!$successor) {
+                    $successor = Participant::where('conversation_id', $id)
+                        ->orderBy('id', 'asc')
+                        ->first();
+                }
+
+                if ($successor) {
+                    $successor->update(['role' => Participant::ROLE_ADMIN]);
                 }
             }
         }
 
         return response()->json(['message' => 'Member removed successfully.']);
+    }
+
+    public function updateMemberRole(Request $request, $id, $userId)
+    {
+        $validated = $request->validate([
+            'role' => ['required', 'string', 'in:admin,sub_admin,member'],
+        ]);
+
+        $authUserId = auth()->id();
+        $conversation = Conversation::findOrFail($id);
+
+        if (!$conversation->is_group) {
+            return response()->json(['message' => 'Not a group chat.'], 400);
+        }
+
+        $adminParticipant = Participant::where('conversation_id', $id)
+            ->where('user_id', $authUserId)
+            ->where('role', Participant::ROLE_ADMIN)
+            ->first();
+
+        if (!$adminParticipant) {
+            return response()->json(['message' => 'Only group admins can change member roles.'], 403);
+        }
+
+        $targetParticipant = Participant::where('conversation_id', $id)
+            ->where('user_id', $userId)
+            ->first();
+
+        if (!$targetParticipant) {
+            return response()->json(['message' => 'Target user is not a member of this group.'], 404);
+        }
+
+        $newRole = $validated['role'];
+
+        if ((int) $userId === (int) $authUserId && $newRole !== Participant::ROLE_ADMIN) {
+            return response()->json(['message' => 'Admin cannot demote themselves directly. Transfer admin role to another member first.'], 422);
+        }
+
+        DB::transaction(function () use ($adminParticipant, $targetParticipant, $newRole, $userId, $authUserId) {
+            $targetParticipant->update(['role' => $newRole]);
+
+            // Nếu chuyển nhượng quyền Trưởng nhóm (admin) cho người khác, hạ người chuyển xuống sub_admin
+            if ($newRole === Participant::ROLE_ADMIN && (int) $userId !== (int) $authUserId) {
+                $adminParticipant->update(['role' => Participant::ROLE_SUB_ADMIN]);
+            }
+        });
+
+        $loadedConversation = $conversation->load(['participants.user' => function ($q) {
+            $q->select('id', 'name', 'username', 'avatar', 'is_online', 'last_active_at')->with('activeStatus');
+        }]);
+
+        return response()->json([
+            'message'      => 'Member role updated successfully.',
+            'participant'  => $targetParticipant->fresh(),
+            'conversation' => $loadedConversation,
+        ]);
     }
 
     public function updateGroup(Request $request, $id)
@@ -252,13 +329,13 @@ class ConversationController extends Controller
             return response()->json(['message' => 'Not a group chat.'], 400);
         }
 
-        $adminParticipant = Participant::where('conversation_id', $id)
+        $managerParticipant = Participant::where('conversation_id', $id)
             ->where('user_id', $authUserId)
-            ->where('role', 'admin')
+            ->whereIn('role', [Participant::ROLE_ADMIN, Participant::ROLE_SUB_ADMIN])
             ->first();
 
-        if (!$adminParticipant) {
-            return response()->json(['message' => 'Only admins can update group info.'], 403);
+        if (!$managerParticipant) {
+            return response()->json(['message' => 'Only admins or sub-admins can update group info.'], 403);
         }
 
         $updates = [];
@@ -313,8 +390,6 @@ class ConversationController extends Controller
 
         $participant->update([
             'last_read_message_id' => $request->message_id,
-            // If they read it, they implicitly delivered it too
-            'last_delivered_message_id' => $request->message_id,
         ]);
 
         broadcast(new \App\Events\MessageRead($id, $request->message_id, $authUserId))->toOthers();

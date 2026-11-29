@@ -20,25 +20,52 @@ class GoogleAuthController extends Controller
             'token' => ['required', 'string'],
         ]);
 
+        $googleUser = null;
         try {
             /** @var \Laravel\Socialite\Two\GoogleProvider $driver */
             $driver = Socialite::driver('google');
             $googleUser = $driver->stateless()->userFromToken($request->token);
         } catch (\Throwable $e) {
-            return response()->json([
-                'message' => 'Invalid or expired Google token.',
-                'error' => $e->getMessage(),
-            ], 401);
+            // Thử kiểm tra id_token qua endpoint Google tokeninfo (dành cho Mobile Flutter SDK)
+            try {
+                $response = \Illuminate\Support\Facades\Http::timeout(6)->get('https://oauth2.googleapis.com/tokeninfo', [
+                    'id_token' => $request->token,
+                ]);
+                if ($response->successful() && !empty($response->json('sub'))) {
+                    $payload = $response->json();
+                    $googleUser = (object) [
+                        'id' => $payload['sub'],
+                        'email' => $payload['email'] ?? null,
+                        'name' => $payload['name'] ?? (isset($payload['email']) ? \Illuminate\Support\Str::before($payload['email'], '@') : 'User'),
+                        'avatar' => $payload['picture'] ?? null,
+                    ];
+                }
+            } catch (\Throwable $idEx) {
+                // Ignore fallback error
+            }
+
+            if (!$googleUser) {
+                return response()->json([
+                    'message' => 'Invalid or expired Google token.',
+                    'error' => $e->getMessage(),
+                ], 401);
+            }
         }
 
-        $user = User::where('google_id', $googleUser->getId())
-            ->orWhere('email', $googleUser->getEmail())
+        $googleId = method_exists($googleUser, 'getId') ? $googleUser->getId() : $googleUser->id;
+        $googleEmail = method_exists($googleUser, 'getEmail') ? $googleUser->getEmail() : $googleUser->email;
+        $googleAvatar = method_exists($googleUser, 'getAvatar') ? $googleUser->getAvatar() : ($googleUser->avatar ?? null);
+
+        $user = User::where('google_id', $googleId)
+            ->when($googleEmail, function ($query, $email) {
+                $query->orWhere('email', $email);
+            })
             ->first();
 
         if ($user) {
-            $user->google_id = $googleUser->getId();
-            if ($user->avatar !== $googleUser->getAvatar()) {
-                $user->avatar = $googleUser->getAvatar();
+            $user->google_id = $googleId;
+            if ($user->avatar !== $googleAvatar && $googleAvatar) {
+                $user->avatar = $googleAvatar;
             }
             $user->save();
         } else {
@@ -59,8 +86,12 @@ class GoogleAuthController extends Controller
      */
     private function createUserFromGoogle($googleUser): User
     {
-        $email = $googleUser->getEmail();
-        $prefix = Str::before($email, '@');
+        $googleId = method_exists($googleUser, 'getId') ? $googleUser->getId() : $googleUser->id;
+        $email = method_exists($googleUser, 'getEmail') ? $googleUser->getEmail() : $googleUser->email;
+        $name = method_exists($googleUser, 'getName') ? $googleUser->getName() : ($googleUser->name ?? null);
+        $avatar = method_exists($googleUser, 'getAvatar') ? $googleUser->getAvatar() : ($googleUser->avatar ?? null);
+
+        $prefix = Str::before($email ?? 'user', '@');
         $username = $prefix . '_' . Str::lower(Str::random(6));
 
         while (User::where('username', $username)->exists()) {
@@ -68,10 +99,10 @@ class GoogleAuthController extends Controller
         }
 
         return User::create([
-            'google_id' => $googleUser->getId(),
+            'google_id' => $googleId,
             'email' => $email,
-            'name' => $googleUser->getName() ?? $prefix,
-            'avatar' => $googleUser->getAvatar(),
+            'name' => $name ?? $prefix,
+            'avatar' => $avatar,
             'username' => $username,
             'password' => null,
         ]);
