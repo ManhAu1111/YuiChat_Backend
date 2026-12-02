@@ -29,9 +29,34 @@ class Participant extends Model
         'conversation_id',
         'user_id',
         'role',
+        'is_pinned',
+        'pinned_at',
+        'is_muted',
+        'muted_until',
         'last_read_message_id',
         'last_delivered_message_id',
     ];
+
+    protected function casts(): array
+    {
+        return [
+            'is_pinned'   => 'boolean',
+            'pinned_at'   => 'datetime',
+            'is_muted'    => 'boolean',
+            'muted_until' => 'datetime',
+        ];
+    }
+
+    public function isCurrentlyMuted(): bool
+    {
+        if (!$this->is_muted) {
+            return false;
+        }
+        if ($this->muted_until === null) {
+            return true;
+        }
+        return $this->muted_until->isFuture();
+    }
 
     public function isAdmin(): bool
     {

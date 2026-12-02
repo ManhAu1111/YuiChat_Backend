@@ -6,6 +6,10 @@ use App\Http\Controllers\Controller;
 use App\Models\Conversation;
 use App\Models\Message;
 use App\Models\Participant;
+use App\Models\Sticker;
+use App\Models\User;
+use App\Models\UserBlock;
+use App\Modules\Chat\Notifications\MessageReactionNoti;
 use App\Events\MessageSent;
 use App\Events\MessageUpdated;
 use App\Jobs\SendFcmNotification;
@@ -42,7 +46,8 @@ class MessageController extends Controller
     {
         $validated = $request->validate([
             'content'        => ['nullable', 'string'],
-            'type'           => ['nullable', 'string', 'in:text,image,file'],
+            'type'           => ['nullable', 'string', 'in:text,image,file,sticker'],
+            'metadata'       => ['nullable', 'array'],
             'attachment_url' => ['nullable', 'string'],
             'file_name'      => ['nullable', 'string', 'max:255'],
             'file_type'      => ['nullable', 'string', 'max:100'],
@@ -54,11 +59,14 @@ class MessageController extends Controller
             'attachments.*.file_size' => ['nullable', 'integer', 'min:0'],
         ]);
 
+        $type = $validated['type'] ?? 'text';
         $hasAttachments = !empty($validated['attachments']) || !empty($validated['attachment_url']);
+        $inputMetadata = $validated['metadata'] ?? [];
+        $hasSticker = $type === 'sticker' && (!empty($inputMetadata['sticker_id']) || !empty($inputMetadata['sticker_url']));
 
-        // Cần có ít nhất content hoặc attachment
-        if (empty($validated['content']) && !$hasAttachments) {
-            return response()->json(['message' => 'Tin nhắn phải có nội dung hoặc file đính kèm.'], 422);
+        // Cần có ít nhất content, attachment hoặc sticker hợp lệ
+        if (empty($validated['content']) && !$hasAttachments && !$hasSticker) {
+            return response()->json(['message' => 'Tin nhắn phải có nội dung, nhãn dán hoặc file đính kèm.'], 422);
         }
 
         $authUserId = auth()->id();
@@ -69,6 +77,17 @@ class MessageController extends Controller
 
         if (!$isParticipant) {
             return response()->json(['message' => 'Action unauthorized.'], 403);
+        }
+
+        // Kiểm tra trạng thái chặn đối với hội thoại 1-1
+        $conversationObj = Conversation::find($conversationId);
+        if ($conversationObj && !$conversationObj->is_group) {
+            $otherUserId = Participant::where('conversation_id', $conversationId)
+                ->where('user_id', '!=', $authUserId)
+                ->value('user_id');
+            if ($otherUserId && UserBlock::isBlockedBetween((int) $authUserId, (int) $otherUserId)) {
+                return response()->json(['message' => 'Không thể gửi tin nhắn do có trạng thái chặn.'], 403);
+            }
         }
 
         $attachmentsData = $validated['attachments'] ?? [];
@@ -82,14 +101,34 @@ class MessageController extends Controller
         }
 
         // Xác định type: nếu không truyền lên thì suy ra từ attachment
-        $type = $validated['type'] ?? 'text';
         if ($type === 'text' && !empty($attachmentsData)) {
             $type = str_starts_with($attachmentsData[0]['file_type'] ?? '', 'image/') ? 'image' : 'file';
         }
 
-        // Lưu metadata file vào cột metadata của message
+        // Lưu metadata vào cột metadata của message (hỗ trợ cả file đính kèm và sticker)
         $metadata = null;
-        if (!empty($attachmentsData)) {
+        $contentText = $validated['content'] ?? null;
+        if ($type === 'sticker') {
+            $sticker = !empty($inputMetadata['sticker_id']) ? Sticker::find($inputMetadata['sticker_id']) : null;
+            if ($sticker) {
+                $metadata = [
+                    'sticker_id'  => $sticker->id,
+                    'pack_id'     => $sticker->pack_id,
+                    'sticker_url' => $sticker->image_url,
+                    'format'      => $sticker->format,
+                    'alt'         => $inputMetadata['alt'] ?? $sticker->code,
+                ];
+            } else {
+                $metadata = [
+                    'sticker_id'  => $inputMetadata['sticker_id'] ?? null,
+                    'pack_id'     => $inputMetadata['pack_id'] ?? null,
+                    'sticker_url' => $inputMetadata['sticker_url'] ?? null,
+                    'format'      => $inputMetadata['format'] ?? 'png',
+                    'alt'         => $inputMetadata['alt'] ?? 'Sticker',
+                ];
+            }
+            $contentText = $contentText ?: '[Nhãn dán]';
+        } elseif (!empty($attachmentsData)) {
             if (count($attachmentsData) === 1) {
                 $metadata = [
                     'file_name' => $attachmentsData[0]['file_name'] ?? null,
@@ -104,7 +143,7 @@ class MessageController extends Controller
         $message = Message::create([
             'conversation_id' => (int) $conversationId,
             'sender_id'       => (int) $authUserId,
-            'content'         => $validated['content'] ?? null,
+            'content'         => $contentText,
             'type'            => $type,
             'is_pinned'       => false,
             'metadata'        => $metadata,
@@ -124,9 +163,11 @@ class MessageController extends Controller
 
         broadcast(new MessageSent($messageWithRelations))->toOthers();
 
-        // Dispatch FCM Push Notifications
+        // Dispatch FCM Push Notifications (bỏ qua những thành viên đang tắt thông báo)
         $recipientIds = Participant::where('conversation_id', $conversationId)
             ->where('user_id', '!=', $authUserId)
+            ->get()
+            ->filter(fn ($p) => !$p->isCurrentlyMuted())
             ->pluck('user_id')
             ->toArray();
 
@@ -134,7 +175,12 @@ class MessageController extends Controller
             $senderName = $messageWithRelations->sender->name ?? 'Người dùng';
             $title = "Tin nhắn mới từ " . $senderName;
             $body = clone $message;
-            $bodyText = $body->type === 'text' ? $body->content : "Đã gửi " . ($body->type === 'image' ? 'một ảnh' : 'một file');
+            $bodyText = match ($body->type) {
+                'text'    => $body->content,
+                'image'   => 'Đã gửi một ảnh',
+                'sticker' => 'Đã gửi một nhãn dán',
+                default   => 'Đã gửi một file',
+            };
             
             SendFcmNotification::dispatch($recipientIds, $title, $bodyText, [
                 'conversation_id' => (string) $conversationId,
@@ -286,7 +332,7 @@ class MessageController extends Controller
                 ], 403);
             }
 
-            if ($viewerRole === Participant::ROLE_SUB_ADMIN) {
+            if ($viewerRole === Participant::ROLE_SUB_ADMIN && (int) $message->sender_id !== $authUserId) {
                 $senderParticipant = Participant::where('conversation_id', $message->conversation_id)
                     ->where('user_id', $message->sender_id)
                     ->first();
@@ -357,6 +403,95 @@ class MessageController extends Controller
         return response()->json($messageWithRelations, 200);
     }
 
+    public function react(Request $request, $id)
+    {
+        $validated = $request->validate([
+            'emoji' => ['required', 'string', 'min:1', 'max:16'],
+        ]);
+
+        $authUser = auth()->user();
+        $authUserId = (int) $authUser->id;
+        $message = Message::withTrashed()->find($id);
+
+        if (!$message) {
+            return response()->json(['message' => 'Message not found.'], 404);
+        }
+
+        if ($message->trashed()) {
+            return response()->json(['message' => 'Cannot react to a recalled message.'], 422);
+        }
+
+        $isParticipant = Participant::where('conversation_id', $message->conversation_id)
+            ->where('user_id', $authUserId)
+            ->exists();
+
+        if (!$isParticipant) {
+            return response()->json(['message' => 'Unauthorized access to this conversation.'], 403);
+        }
+
+        $emoji = trim($validated['emoji']);
+        $reactions = is_array($message->reactions) ? array_values($message->reactions) : [];
+        $existingIndex = null;
+
+        foreach ($reactions as $idx => $item) {
+            if ((int) ($item['user_id'] ?? 0) === $authUserId) {
+                $existingIndex = $idx;
+                break;
+            }
+        }
+
+        $isAddedOrChanged = false;
+        if ($existingIndex !== null) {
+            if (($reactions[$existingIndex]['emoji'] ?? '') === $emoji) {
+                // Bấm lại đúng cảm xúc hiện tại -> Gỡ cảm xúc
+                array_splice($reactions, $existingIndex, 1);
+            } else {
+                // Đổi sang cảm xúc khác
+                $reactions[$existingIndex] = [
+                    'user_id'    => $authUserId,
+                    'user_name'  => $authUser->name,
+                    'emoji'      => $emoji,
+                    'reacted_at' => now()->toISOString(),
+                ];
+                $isAddedOrChanged = true;
+            }
+        } else {
+            $reactions[] = [
+                'user_id'    => $authUserId,
+                'user_name'  => $authUser->name,
+                'emoji'      => $emoji,
+                'reacted_at' => now()->toISOString(),
+            ];
+            $isAddedOrChanged = true;
+        }
+
+        $message->reactions = array_values($reactions);
+        $message->save();
+
+        // Gửi thông báo cho người gửi tin nhắn nếu người thả cảm xúc là người khác
+        if ($isAddedOrChanged && (int) $message->sender_id !== $authUserId) {
+            $senderUser = User::find($message->sender_id);
+            if ($senderUser) {
+                $preview = $message->type === 'text'
+                    ? mb_substr((string) $message->content, 0, 60)
+                    : ($message->type === 'sticker' ? '[Nhãn dán]' : '[Tệp đính kèm]');
+
+                $senderUser->notify(new MessageReactionNoti(
+                    (string) ($message->_id ?? $message->id),
+                    $emoji,
+                    $authUser->name,
+                    (int) $message->conversation_id,
+                    $preview
+                ));
+            }
+        }
+
+        $messageWithRelations = $message->load(['sender:id,name,username,avatar']);
+        broadcast(new MessageUpdated($messageWithRelations, 'reacted'))->toOthers();
+
+        return response()->json($messageWithRelations, 200);
+    }
+
     public function search(Request $request, $conversationId)
     {
         $validated = $request->validate([
@@ -406,8 +541,8 @@ class MessageController extends Controller
             'additional_text'           => ['nullable', 'string', 'max:2000'],
         ]);
 
-        $authUserId = auth()->id();
-        $targetIds = $validated['target_conversation_ids'];
+        $authUserId = (int) auth()->id();
+        $targetIds = array_values(array_unique($validated['target_conversation_ids']));
 
         // Verify the user is a participant in all target conversations
         $validConversationsCount = Participant::whereIn('conversation_id', $targetIds)
@@ -418,10 +553,24 @@ class MessageController extends Controller
             return response()->json(['message' => 'Unauthorized access to some conversations.'], 403);
         }
 
-        // Fetch original messages if message_ids are provided
+        // Fetch original messages ONLY from conversations the user belongs to (anti-IDOR)
         $originalMessages = collect();
         if (!empty($validated['message_ids'])) {
-            $originalMessages = Message::whereIn('_id', $validated['message_ids'])->get();
+            $requestedMsgIds = array_values(array_unique($validated['message_ids']));
+            $allowedSourceConvIds = Participant::where('user_id', $authUserId)
+                ->pluck('conversation_id')
+                ->map(fn ($cid) => (int) $cid)
+                ->toArray();
+
+            $originalMessages = Message::whereIn('_id', $requestedMsgIds)
+                ->whereIn('conversation_id', $allowedSourceConvIds)
+                ->get();
+
+            if ($originalMessages->count() !== count($requestedMsgIds)) {
+                return response()->json([
+                    'message' => 'Unauthorized access to one or more source messages.',
+                ], 403);
+            }
         }
 
         $newMessagesCount = 0;

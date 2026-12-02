@@ -36,7 +36,7 @@ class UserOnlineStatusChanged implements ShouldBroadcastNow
     public function broadcastOn(): array
     {
         return [
-            new Channel('user-status'),
+            new PrivateChannel('user-status'),
         ];
     }
 

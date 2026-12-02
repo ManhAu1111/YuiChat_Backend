@@ -33,6 +33,24 @@ class GoogleAuthController extends Controller
                 ]);
                 if ($response->successful() && !empty($response->json('sub'))) {
                     $payload = $response->json();
+
+                    // Xác minh email_verified bắt buộc là true
+                    $isEmailVerified = filter_var($payload['email_verified'] ?? false, FILTER_VALIDATE_BOOLEAN);
+                    if (!$isEmailVerified) {
+                        return response()->json([
+                            'message' => 'Google account email is not verified.',
+                        ], 401);
+                    }
+
+                    // Xác minh Audience (aud) phải khớp Client ID của YuiChat
+                    $allowedClientIds = array_filter(array_map('trim', explode(',', (string) (env('GOOGLE_ALLOWED_CLIENT_IDS') ?: config('services.google.client_id')))));
+                    $tokenAud = $payload['aud'] ?? null;
+                    if (!empty($allowedClientIds) && (!$tokenAud || !in_array($tokenAud, $allowedClientIds, true))) {
+                        return response()->json([
+                            'message' => 'Invalid Google token audience.',
+                        ], 401);
+                    }
+
                     $googleUser = (object) [
                         'id' => $payload['sub'],
                         'email' => $payload['email'] ?? null,
@@ -47,7 +65,6 @@ class GoogleAuthController extends Controller
             if (!$googleUser) {
                 return response()->json([
                     'message' => 'Invalid or expired Google token.',
-                    'error' => $e->getMessage(),
                 ], 401);
             }
         }

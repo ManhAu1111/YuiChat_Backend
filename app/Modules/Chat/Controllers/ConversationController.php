@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Conversation;
 use App\Models\Participant;
 use App\Models\User;
+use App\Models\UserBlock;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -25,7 +26,22 @@ class ConversationController extends Controller
                 }
             ])
             ->orderByDesc('updated_at')
-            ->get();
+            ->get()
+            ->map(function ($conv) use ($authUserId) {
+                $myParticipant = $conv->participants->firstWhere('user_id', $authUserId);
+                $conv->setAttribute('is_pinned', (bool) ($myParticipant?->is_pinned ?? false));
+                $conv->setAttribute('pinned_at', $myParticipant?->pinned_at);
+                $conv->setAttribute('is_muted', (bool) ($myParticipant?->isCurrentlyMuted() ?? false));
+                $conv->setAttribute('muted_until', $myParticipant?->muted_until);
+                return $conv;
+            })
+            ->sortByDesc(function ($conv) {
+                $pinFlag = $conv->is_pinned ? 1 : 0;
+                $pinTime = $conv->pinned_at ? $conv->pinned_at->timestamp : 0;
+                $updatedTime = $conv->updated_at ? $conv->updated_at->timestamp : 0;
+                return [$pinFlag, $pinTime, $updatedTime];
+            })
+            ->values();
 
         return response()->json($conversations);
     }
@@ -36,8 +52,12 @@ class ConversationController extends Controller
             'target_user_id' => ['required', 'exists:users,id'],
         ]);
 
-        $authUserId = auth()->id();
-        $targetUserId = $request->target_user_id;
+        $authUserId = (int) auth()->id();
+        $targetUserId = (int) $request->target_user_id;
+
+        if (UserBlock::isBlockedBetween($authUserId, $targetUserId)) {
+            return response()->json(['message' => 'Không thể tạo cuộc trò chuyện do có trạng thái chặn.'], 403);
+        }
 
         // Tìm cuộc hội thoại 1-1 đã tồn tại giữa 2 người này
         $conversation = Conversation::where('is_group', false)
@@ -308,6 +328,8 @@ class ConversationController extends Controller
             $q->select('id', 'name', 'username', 'avatar', 'is_online', 'last_active_at')->with('activeStatus');
         }]);
 
+        broadcast(new \App\Events\GroupUpdated($loadedConversation, 'role_updated'))->toOthers();
+
         return response()->json([
             'message'      => 'Member role updated successfully.',
             'participant'  => $targetParticipant->fresh(),
@@ -395,5 +417,96 @@ class ConversationController extends Controller
         broadcast(new \App\Events\MessageRead($id, $request->message_id, $authUserId))->toOthers();
 
         return response()->json(['message' => 'Marked as read']);
+    }
+
+    public function togglePin(Request $request, $id)
+    {
+        $validated = $request->validate([
+            'is_pinned' => ['nullable', 'boolean'],
+        ]);
+
+        $authUserId = (int) auth()->id();
+        $participant = Participant::where('conversation_id', $id)
+            ->where('user_id', $authUserId)
+            ->first();
+
+        if (!$participant) {
+            return response()->json(['message' => 'Unauthorized access to this conversation.'], 403);
+        }
+
+        $targetPin = array_key_exists('is_pinned', $validated) && $validated['is_pinned'] !== null
+            ? (bool) $validated['is_pinned']
+            : !$participant->is_pinned;
+
+        if ($targetPin && !$participant->is_pinned) {
+            $pinnedCount = Participant::where('user_id', $authUserId)
+                ->where('is_pinned', true)
+                ->count();
+
+            if ($pinnedCount >= 5) {
+                return response()->json([
+                    'message' => 'Bạn chỉ có thể ghim tối đa 5 cuộc hội thoại.',
+                ], 422);
+            }
+        }
+
+        $participant->update([
+            'is_pinned' => $targetPin,
+            'pinned_at' => $targetPin ? now() : null,
+        ]);
+
+        $totalPinned = Participant::where('user_id', $authUserId)
+            ->where('is_pinned', true)
+            ->count();
+
+        return response()->json([
+            'conversation_id' => (int) $id,
+            'is_pinned'       => (bool) $participant->is_pinned,
+            'pinned_at'       => $participant->pinned_at,
+            'pinned_count'    => $totalPinned,
+        ], 200);
+    }
+
+    public function toggleMute(Request $request, $id)
+    {
+        $validated = $request->validate([
+            'mute'             => ['nullable', 'boolean'],
+            'duration_minutes' => ['nullable', 'integer', 'min:1', 'max:525600'],
+            'forever'          => ['nullable', 'boolean'],
+        ]);
+
+        $authUserId = (int) auth()->id();
+        $participant = Participant::where('conversation_id', $id)
+            ->where('user_id', $authUserId)
+            ->first();
+
+        if (!$participant) {
+            return response()->json(['message' => 'Unauthorized access to this conversation.'], 403);
+        }
+
+        $shouldMute = array_key_exists('mute', $validated) && $validated['mute'] !== null
+            ? (bool) $validated['mute']
+            : !$participant->isCurrentlyMuted();
+
+        if (!$shouldMute) {
+            $participant->update([
+                'is_muted'    => false,
+                'muted_until' => null,
+            ]);
+        } else {
+            $isForever = (bool) ($validated['forever'] ?? false) || empty($validated['duration_minutes']);
+            $participant->update([
+                'is_muted'    => true,
+                'muted_until' => $isForever ? null : now()->addMinutes((int) $validated['duration_minutes']),
+            ]);
+        }
+
+        $participant->refresh();
+
+        return response()->json([
+            'conversation_id' => (int) $id,
+            'is_muted'        => $participant->isCurrentlyMuted(),
+            'muted_until'     => $participant->muted_until,
+        ], 200);
     }
 }

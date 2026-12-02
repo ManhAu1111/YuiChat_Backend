@@ -64,11 +64,10 @@ class UserController extends Controller
             $user->load('activeStatus');
         }
 
-        return response()->json([
+        $data = [
             'id' => $user->id,
             'name' => $user->name,
             'username' => $user->username,
-            'email' => $user->email, // Optional, might want to hide email of non-friends for privacy, but we'll return it for now.
             'avatar' => $user->avatar,
             'is_online' => $user->is_online,
             'status' => $user->activeStatus ? [
@@ -76,6 +75,13 @@ class UserController extends Controller
                 'content' => $user->activeStatus->content,
                 'icon' => $user->activeStatus->icon,
             ] : null,
-        ]);
+        ];
+
+        // Chỉ trả về email khi người dùng xem hồ sơ của chính mình
+        if ($isSelf) {
+            $data['email'] = $user->email;
+        }
+
+        return response()->json($data);
     }
 }

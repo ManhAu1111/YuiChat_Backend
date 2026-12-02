@@ -34,5 +34,14 @@ class UserBlock extends Model
     {
         return $this->belongsTo(User::class, 'blocked_id');
     }
+
+    public static function isBlockedBetween(int $userA, int $userB): bool
+    {
+        return self::where(function ($q) use ($userA, $userB) {
+            $q->where('blocker_id', $userA)->where('blocked_id', $userB);
+        })->orWhere(function ($q) use ($userA, $userB) {
+            $q->where('blocker_id', $userB)->where('blocked_id', $userA);
+        })->exists();
+    }
 }
 

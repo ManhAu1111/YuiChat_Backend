@@ -14,6 +14,8 @@ use App\Mail\ForgotPasswordOtpMail;
 
 class AuthController extends Controller
 {
+    private const MAX_OTP_ATTEMPTS = 5;
+
     public function sendOtp(Request $request)
     {
         $request->validate([
@@ -22,10 +24,11 @@ class AuthController extends Controller
             'name' => ['required', 'string', 'max:255'],
         ]);
 
-        $otp = sprintf('%06d', mt_rand(0, 999999));
-        
+        $otp = sprintf('%06d', random_int(0, 999999));
+
         Cache::put("otp_register_{$request->email}", $otp, now()->addMinutes(10));
-        
+        Cache::forget("otp_register_attempts_{$request->email}");
+
         Mail::to($request->email)->send(new RegisterOtpMail($otp));
 
         return response()->json(['message' => 'Mã OTP đã được gửi.']);
@@ -38,16 +41,30 @@ class AuthController extends Controller
             'otp' => ['required', 'string', 'size:6'],
         ]);
 
-        $cachedOtp = Cache::get("otp_register_{$request->email}");
+        $otpKey = "otp_register_{$request->email}";
+        $attemptsKey = "otp_register_attempts_{$request->email}";
+        $cachedOtp = Cache::get($otpKey);
 
-        if (! $cachedOtp || $cachedOtp !== $request->otp) {
+        if (! $cachedOtp || ! hash_equals((string) $cachedOtp, (string) $request->otp)) {
+            if ($cachedOtp) {
+                $attempts = (int) Cache::get($attemptsKey, 0) + 1;
+                if ($attempts >= self::MAX_OTP_ATTEMPTS) {
+                    Cache::forget($otpKey);
+                    Cache::forget($attemptsKey);
+                    throw ValidationException::withMessages([
+                        'otp' => ['Bạn đã nhập sai quá số lần quy định. Vui lòng yêu cầu mã OTP mới.'],
+                    ]);
+                }
+                Cache::put($attemptsKey, $attempts, now()->addMinutes(10));
+            }
             throw ValidationException::withMessages([
                 'otp' => ['Mã OTP không đúng hoặc đã hết hạn.'],
             ]);
         }
 
         Cache::put("otp_verified_{$request->email}", true, now()->addMinutes(15));
-        Cache::forget("otp_register_{$request->email}");
+        Cache::forget($otpKey);
+        Cache::forget($attemptsKey);
 
         return response()->json(['message' => 'Xác thực OTP thành công.']);
     }
@@ -125,16 +142,21 @@ class AuthController extends Controller
     public function sendForgotPasswordOtp(Request $request)
     {
         $request->validate([
-            'email' => ['required', 'string', 'email', 'max:255', 'exists:users,email'],
+            'email' => ['required', 'string', 'email', 'max:255'],
         ]);
 
-        $otp = sprintf('%06d', mt_rand(0, 999999));
-        
-        Cache::put("otp_forgot_{$request->email}", $otp, now()->addMinutes(10));
-        
-        Mail::to($request->email)->send(new ForgotPasswordOtpMail($otp));
+        // Tránh lộ trạng thái tồn tại email (Anti User Enumeration)
+        $userExists = User::where('email', $request->email)->exists();
+        if ($userExists) {
+            $otp = sprintf('%06d', random_int(0, 999999));
 
-        return response()->json(['message' => 'Mã OTP khôi phục mật khẩu đã được gửi.']);
+            Cache::put("otp_forgot_{$request->email}", $otp, now()->addMinutes(10));
+            Cache::forget("otp_forgot_attempts_{$request->email}");
+
+            Mail::to($request->email)->send(new ForgotPasswordOtpMail($otp));
+        }
+
+        return response()->json(['message' => 'Nếu email tồn tại trong hệ thống, mã OTP khôi phục mật khẩu đã được gửi.']);
     }
 
     public function verifyForgotPasswordOtp(Request $request)
@@ -144,16 +166,30 @@ class AuthController extends Controller
             'otp' => ['required', 'string', 'size:6'],
         ]);
 
-        $cachedOtp = Cache::get("otp_forgot_{$request->email}");
+        $otpKey = "otp_forgot_{$request->email}";
+        $attemptsKey = "otp_forgot_attempts_{$request->email}";
+        $cachedOtp = Cache::get($otpKey);
 
-        if (! $cachedOtp || $cachedOtp !== $request->otp) {
+        if (! $cachedOtp || ! hash_equals((string) $cachedOtp, (string) $request->otp)) {
+            if ($cachedOtp) {
+                $attempts = (int) Cache::get($attemptsKey, 0) + 1;
+                if ($attempts >= self::MAX_OTP_ATTEMPTS) {
+                    Cache::forget($otpKey);
+                    Cache::forget($attemptsKey);
+                    throw ValidationException::withMessages([
+                        'otp' => ['Bạn đã nhập sai quá số lần quy định. Vui lòng yêu cầu mã OTP mới.'],
+                    ]);
+                }
+                Cache::put($attemptsKey, $attempts, now()->addMinutes(10));
+            }
             throw ValidationException::withMessages([
                 'otp' => ['Mã OTP không đúng hoặc đã hết hạn.'],
             ]);
         }
 
         Cache::put("otp_forgot_verified_{$request->email}", true, now()->addMinutes(15));
-        Cache::forget("otp_forgot_{$request->email}");
+        Cache::forget($otpKey);
+        Cache::forget($attemptsKey);
 
         return response()->json(['message' => 'Xác thực OTP thành công.']);
     }
@@ -174,6 +210,9 @@ class AuthController extends Controller
         $user = User::where('email', $validated['email'])->first();
         $user->password = Hash::make($validated['password']);
         $user->save();
+
+        // Thu hồi toàn bộ token đăng nhập cũ sau khi đổi mật khẩu
+        $user->tokens()->delete();
 
         Cache::forget("otp_forgot_verified_{$validated['email']}");
 

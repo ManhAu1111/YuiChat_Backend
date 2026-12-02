@@ -20,3 +20,8 @@ Broadcast::channel('App.Models.User.{userId}', function ($user, $userId) {
     return (int) $user->id === (int) $userId;
 });
 
+// Chỉ người dùng đã đăng nhập mới được phép lắng nghe trạng thái online/mood
+Broadcast::channel('user-status', function ($user) {
+    return $user !== null;
+});
+

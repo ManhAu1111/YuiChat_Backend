@@ -273,4 +273,67 @@ class ConversationTest extends TestCase
             'role' => Participant::ROLE_MEMBER
         ]);
     }
+
+    public function test_user_can_pin_up_to_5_conversations_and_6th_fails()
+    {
+        $user = User::factory()->create();
+        $conversations = [];
+
+        for ($i = 0; $i < 6; $i++) {
+            $other = User::factory()->create();
+            $conv = Conversation::create(['is_group' => false]);
+            Participant::create(['conversation_id' => $conv->id, 'user_id' => $user->id, 'role' => Participant::ROLE_MEMBER]);
+            Participant::create(['conversation_id' => $conv->id, 'user_id' => $other->id, 'role' => Participant::ROLE_MEMBER]);
+            $conversations[] = $conv;
+        }
+
+        // Pin 5 conversations -> all succeed
+        for ($i = 0; $i < 5; $i++) {
+            $this->actingAs($user)
+                 ->patchJson("/api/conversations/{$conversations[$i]->id}/pin", ['is_pinned' => true])
+                 ->assertStatus(200)
+                 ->assertJsonFragment(['is_pinned' => true, 'pinned_count' => $i + 1]);
+        }
+
+        // Pin 6th conversation -> 422
+        $this->actingAs($user)
+             ->patchJson("/api/conversations/{$conversations[5]->id}/pin", ['is_pinned' => true])
+             ->assertStatus(422);
+
+        // Unpin 1st conversation -> succeeds, now 6th can be pinned
+        $this->actingAs($user)
+             ->patchJson("/api/conversations/{$conversations[0]->id}/pin", ['is_pinned' => false])
+             ->assertStatus(200)
+             ->assertJsonFragment(['is_pinned' => false, 'pinned_count' => 4]);
+
+        $this->actingAs($user)
+             ->patchJson("/api/conversations/{$conversations[5]->id}/pin", ['is_pinned' => true])
+             ->assertStatus(200)
+             ->assertJsonFragment(['is_pinned' => true, 'pinned_count' => 5]);
+    }
+
+    public function test_user_can_mute_and_unmute_conversation()
+    {
+        $user = User::factory()->create();
+        $other = User::factory()->create();
+        $conv = Conversation::create(['is_group' => false]);
+        Participant::create(['conversation_id' => $conv->id, 'user_id' => $user->id, 'role' => Participant::ROLE_MEMBER]);
+        Participant::create(['conversation_id' => $conv->id, 'user_id' => $other->id, 'role' => Participant::ROLE_MEMBER]);
+
+        // Mute for 15 minutes
+        $res1 = $this->actingAs($user)
+                     ->patchJson("/api/conversations/{$conv->id}/mute", ['mute' => true, 'duration_minutes' => 15]);
+        $res1->assertStatus(200)->assertJsonFragment(['is_muted' => true]);
+        $this->assertNotNull($res1->json('muted_until'));
+
+        // Unmute
+        $res2 = $this->actingAs($user)
+                     ->patchJson("/api/conversations/{$conv->id}/mute", ['mute' => false]);
+        $res2->assertStatus(200)->assertJsonFragment(['is_muted' => false, 'muted_until' => null]);
+
+        // Mute forever
+        $res3 = $this->actingAs($user)
+                     ->patchJson("/api/conversations/{$conv->id}/mute", ['mute' => true, 'forever' => true]);
+        $res3->assertStatus(200)->assertJsonFragment(['is_muted' => true, 'muted_until' => null]);
+    }
 }

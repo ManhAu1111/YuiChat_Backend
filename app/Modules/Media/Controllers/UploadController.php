@@ -59,7 +59,8 @@ class UploadController extends Controller
         ]);
 
         $file      = $request->file('file');
-        $extension = $file->getClientOriginalExtension();
+        // Xác định phần mở rộng từ MIME thực tế của tệp thay vì tin vào tên file client gửi lên
+        $extension = $file->extension() ?: $file->guessExtension() ?: 'bin';
         $fileName  = Str::uuid() . '.' . $extension;
         $yearMonth = now()->format('Y/m');
         $path      = "uploads/{$yearMonth}/{$fileName}";

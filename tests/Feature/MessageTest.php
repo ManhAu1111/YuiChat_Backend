@@ -311,4 +311,51 @@ class MessageTest extends TestCase
                  ->assertJsonFragment(['count' => 1])
                  ->assertJsonFragment(['content' => 'Đúng rồi, đi ăn trưa nhé']);
     }
+
+    public function test_user_can_react_change_and_remove_reaction_on_message()
+    {
+        Event::fake([MessageUpdated::class]);
+
+        $user1 = User::factory()->create();
+        $user2 = User::factory()->create();
+        $outsider = User::factory()->create();
+
+        $conversation = Conversation::create(['is_group' => false]);
+        Participant::create(['conversation_id' => $conversation->id, 'user_id' => $user1->id, 'role' => Participant::ROLE_MEMBER]);
+        Participant::create(['conversation_id' => $conversation->id, 'user_id' => $user2->id, 'role' => Participant::ROLE_MEMBER]);
+
+        $message = Message::create([
+            'conversation_id' => $conversation->id,
+            'sender_id'       => $user1->id,
+            'content'         => 'Hello reaction',
+            'type'            => 'text',
+            'reactions'       => [],
+        ]);
+
+        // Outsider cannot react -> 403
+        $this->actingAs($outsider)->postJson("/api/messages/{$message->_id}/react", ['emoji' => '❤️'])
+             ->assertStatus(403);
+
+        // User2 reacts with ❤️ -> added
+        $res1 = $this->actingAs($user2)->postJson("/api/messages/{$message->_id}/react", ['emoji' => '❤️']);
+        $res1->assertStatus(200);
+        $this->assertCount(1, $res1->json('reactions'));
+        $this->assertEquals('❤️', $res1->json('reactions.0.emoji'));
+
+        // User2 changes reaction to 😂 -> updated in-place
+        $res2 = $this->actingAs($user2)->postJson("/api/messages/{$message->_id}/react", ['emoji' => '😂']);
+        $res2->assertStatus(200);
+        $this->assertCount(1, $res2->json('reactions'));
+        $this->assertEquals('😂', $res2->json('reactions.0.emoji'));
+
+        // User2 clicks 😂 again -> removed
+        $res3 = $this->actingAs($user2)->postJson("/api/messages/{$message->_id}/react", ['emoji' => '😂']);
+        $res3->assertStatus(200);
+        $this->assertCount(0, $res3->json('reactions'));
+
+        // Recalled message cannot be reacted to -> 422
+        $message->delete();
+        $this->actingAs($user2)->postJson("/api/messages/{$message->_id}/react", ['emoji' => '👍'])
+             ->assertStatus(422);
+    }
 }

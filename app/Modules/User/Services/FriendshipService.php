@@ -5,6 +5,7 @@ namespace App\Modules\User\Services;
 use App\Models\Friendship;
 use App\Enums\FriendshipStatus;
 use App\Models\User;
+use App\Models\UserBlock;
 use App\Models\Conversation;
 use App\Models\Participant;
 use Exception;
@@ -59,6 +60,10 @@ class FriendshipService
     {
         if ($sender->id === $receiverId) {
             throw new Exception("Cannot send friend request to yourself.");
+        }
+
+        if (UserBlock::isBlockedBetween((int) $sender->id, (int) $receiverId)) {
+            throw new Exception("Cannot send friend request due to block status.");
         }
 
         $exists = Friendship::where(function ($query) use ($sender, $receiverId) {

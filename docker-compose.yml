@@ -35,12 +35,12 @@ services:
     container_name: yuichat_mariadb
     restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: root
-      MYSQL_DATABASE: yuichat
-      MYSQL_USER: admin
-      MYSQL_PASSWORD: 123456
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-root}
+      MYSQL_DATABASE: ${DB_DATABASE:-yuichat}
+      MYSQL_USER: ${DB_USERNAME:-admin}
+      MYSQL_PASSWORD: ${DB_PASSWORD:-123456}
     ports:
-      - "3307:3306"
+      - "127.0.0.1:3307:3306"
     volumes:
       - ../docker-data/mariadb:/var/lib/mysql:z
     networks:
@@ -51,7 +51,7 @@ services:
     container_name: yuichat_mongodb
     restart: unless-stopped
     ports:
-      - "27018:27017"
+      - "127.0.0.1:27018:27017"
     volumes:
       - ../docker-data/mongodb:/data/db:z
     networks:
